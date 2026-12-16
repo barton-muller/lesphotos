@@ -295,7 +295,16 @@ function layoutYears(
   // first stack label lands a few pixels under the one beside JAN (measured
   // 4.4px). They are not in `kept` - the band owns them - so their positions
   // are seeded here as obstacles.
-  const obstacles = [...drawnInBand.values()]
+  const obstacles = [...drawnInBand].map(([year, y]) => ({ year, y }))
+  // A stack label that meets one of those is nudged clear of it, never
+  // dropped: dropping made years vanish and come back as JAN scrolled past.
+  // Newer years sit above the band label, older ones below.
+  const clearOfBand = (k: { year: number; y: number }) => {
+    for (const o of obstacles) {
+      if (Math.abs(k.y - o.y) >= minGap) continue
+      k.y = k.year > o.year ? o.y - minGap : o.y + minGap
+    }
+  }
 
   // Coarsest stride that fits the WHOLE library in the space available.
   //
@@ -354,7 +363,6 @@ function layoutYears(
   // ...) as one label displaced another. The stride is the scale; the near
   // window is an addition to it, and must never displace it.
   const clearsAll = (c: { y: number }, placed: { y: number }[]) =>
-    obstacles.every((o) => Math.abs(o - c.y) >= minGap) &&
     placed.every((k) => Math.abs(k.y - c.y) >= minGap)
 
   const kept: { year: number; y: number }[] = []
@@ -404,6 +412,7 @@ function layoutYears(
 
   for (let sweep = 0; sweep < 12; sweep++) {
     let moved = false
+    kept.forEach(clearOfBand)
     for (let i = 1; i < kept.length; i++) {
       const gap = kept[i].y - kept[i - 1].y
       if (gap < minGap) {
@@ -431,6 +440,8 @@ function layoutYears(
     }
     if (!moved) break
   }
+  // Last word goes to the band labels, which cannot move.
+  kept.forEach(clearOfBand)
 
   return kept.filter((k) => k.y >= top - 0.5 && k.y <= bottom + 0.5)
 }

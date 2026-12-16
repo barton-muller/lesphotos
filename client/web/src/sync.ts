@@ -1,5 +1,6 @@
 import {
   fetchMediaTimelinePaged,
+  fetchTimelineCount,
   fetchTimelineDeltaPaged,
   fetchTimelineMaxSeq,
   thumbsBatchUrl,
@@ -182,7 +183,8 @@ async function deltaSync(
       await db.photos.bulkDelete(toDelete)
     }
     done += page.length
-    onProgress?.(done, done)
+    // A change feed has no known length.
+    onProgress?.(done, 0)
   })
 
   writeLastSeq(maxSeq)
@@ -205,11 +207,9 @@ async function fullRelist(onProgress?: (done: number, total: number) => void): P
 
   let added = 0
   let updated = 0
-  // Total is unknown until the last (short) page arrives, so progress is
-  // reported as "done so far" against itself until then - the caller
-  // renders that as "N photos" rather than "N/M", which is honest about
-  // what is actually known partway through a stream.
   let done = 0
+  // Only for the progress message, so a failure just leaves it unknown (0).
+  const total = await fetchTimelineCount().catch(() => 0)
 
   await fetchMediaTimelinePaged(async (page: TimelineEntry[]) => {
     const toWrite: CachedPhoto[] = []
@@ -224,7 +224,7 @@ async function fullRelist(onProgress?: (done: number, total: number) => void): P
     }
     if (toWrite.length) await db.photos.bulkPut(toWrite)
     done += page.length
-    onProgress?.(done, done)
+    onProgress?.(done, total)
   })
 
   const removedIds = [...cachedById.keys()].filter((id) => !remoteIds.has(id))
@@ -303,6 +303,20 @@ export async function forceFullSync(
   const maxSeq = await fetchTimelineMaxSeq()
   writeLastSeq(maxSeq)
   return result
+}
+
+// A handful of new photos is cheap enough to fetch without being asked (500
+// thumbnails is about 10MB); a whole library is not, and stays behind the
+// menu's "Thumbs" button.
+const AUTO_DOWNLOAD_MAX = 500
+
+export async function shouldAutoDownload(): Promise<boolean> {
+  // Keys only: counts alone would be thrown off by thumbnails left behind by
+  // deleted photos.
+  const have = new Set(await db.thumbnails.toCollection().primaryKeys())
+  const ids = await db.photos.toCollection().primaryKeys()
+  const missing = ids.filter((id) => !have.has(id)).length
+  return missing > 0 && missing <= AUTO_DOWNLOAD_MAX
 }
 
 // The explicit, expensive action: download every thumbnail so the library
@@ -456,7 +470,8 @@ export async function downloadAllThumbnails(
     const found = new Set(entries.map((e) => e.name))
     // bulkPut, not bulkUpdate - see the same note in fetchFrozenShards.
     await db.thumbnails.bulkPut(
-      entries.map((e) => ({ id: e.name, blob: new Blob([e.data]) })),
+      // Typed for the same reason as in fetchFrozenShards.
+      entries.map((e) => ({ id: e.name, blob: new Blob([e.data], { type: 'image/webp' }) })),
     )
     for (const e of entries) invalidateThumbnail(e.name)
     // An id the server didn't return (no derivative yet, or a race with

@@ -720,13 +720,19 @@ export function Timeline({
   // blanks the grid; a table write (a favorite toggle, a sync page) re-reads
   // behind the grid already on screen. Blanking on every write unmounted the
   // whole grid - scroll position included - each time a star was tapped.
+  //
+  // Two refs, because "something is on screen" and "the whole view has been
+  // read" differ during a first sync: each page write cancels the read in
+  // flight, so on a slow phone no read completes until the sync ends, and
+  // blanking until then showed "Loading…" once per page.
+  const shownForRef = useRef<boolean | null>(null)
   const loadedForRef = useRef<boolean | null>(null)
   useEffect(() => {
     let cancelled = false
     // Marked only once a read completes, so a first load cancelled by a sync
     // page still gets the fast first-page path on its retry.
     const fresh = loadedForRef.current !== starredOnly
-    if (fresh) setPhotos(undefined)
+    if (shownForRef.current !== starredOnly) setPhotos(undefined)
     // Sorted by MOMENT date, matching /timeline's own ORDER BY, then by
     // capture time within the moment. Sorting on `date` alone here would
     // silently undo the server's ordering: a photo whose EXIF disagrees
@@ -751,7 +757,7 @@ export function Timeline({
         // Small set - no need for a first-page split.
         const rows = await db.photos.where('favorite').equals(1).toArray()
         if (cancelled) return
-        loadedForRef.current = starredOnly
+        shownForRef.current = loadedForRef.current = starredOnly
         setPhotos(rows.sort(byMomentThenDate))
         return
       }
@@ -771,6 +777,7 @@ export function Timeline({
       if (fresh) {
         const firstPage = await db.photos.orderBy('date').reverse().limit(FIRST_PAGE_SIZE).toArray()
         if (cancelled) return
+        shownForRef.current = starredOnly
         setPhotos([...firstPage].sort(byMomentThenDate))
         const rest = await db.photos.orderBy('date').reverse().offset(FIRST_PAGE_SIZE).toArray()
         if (cancelled) return

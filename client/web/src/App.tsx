@@ -7,7 +7,13 @@ import { StatusBar } from './StatusBar'
 import { useIsNarrow } from './useIsNarrow'
 import { checkSession, fetchServerVersion, login, logout } from './api'
 import { db } from './db'
-import { downloadAllThumbnails, forceFullSync, isLocalStorageError, syncTimeline } from './sync'
+import {
+  downloadAllThumbnails,
+  forceFullSync,
+  isLocalStorageError,
+  shouldAutoDownload,
+  syncTimeline,
+} from './sync'
 
 // Single-column shell: a thin top bar, the grid, and a status bar. The left
 // panel is gone entirely - on a phone it cost more than half the width, and
@@ -111,8 +117,12 @@ function App() {
     syncing.current = true
     setSyncStatus('syncing')
     try {
-      const result = await (force ? forceFullSync : syncTimeline)((done) =>
-        setSyncMessage(`${done} loaded`),
+      const result = await (force ? forceFullSync : syncTimeline)((done, total) =>
+        setSyncMessage(
+          total
+            ? `${done.toLocaleString()} of ${Math.max(done, total).toLocaleString()}`
+            : `${done.toLocaleString()} loaded`,
+        ),
       )
       setServerUnreachable('')
       setLocalStorageError('')
@@ -122,7 +132,9 @@ function App() {
       )
       // The browser demo has no slow link to protect and is useless as a grid
       // of grey tiles, so it fetches its thumbnails straight away.
-      if (import.meta.env.VITE_DEMO) void runDownloadAll()
+      if (import.meta.env.VITE_DEMO || (result.added > 0 && (await shouldAutoDownload()))) {
+        void runDownloadAll()
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       // A sync is also a live authorisation check, and the only place a
