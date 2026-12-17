@@ -663,6 +663,20 @@ def _move_photos_no_scan(conn, photo_paths, dest_moment_path):
     if missing:
         raise FileNotFoundError(f"{len(missing)} photo(s) no longer exist on disk: {missing}")
 
+    # shutil.move silently replaces an existing file, which would destroy an
+    # original (two cameras both producing IMG_0001.jpg is ordinary). Refuse
+    # the whole batch before anything moves. lower(): the Mac dev filesystem
+    # is case-insensitive.
+    names = set()
+    clashes = []
+    for f in photo_paths:
+        dest_file = dest_moment_path / f.name
+        if f.name.lower() in names or (dest_file.exists() and not dest_file.samefile(f)):
+            clashes.append(f.name)
+        names.add(f.name.lower())
+    if clashes:
+        raise FileExistsError(f"a file with the same name is already there: {clashes}")
+
     # parents=True: every existing caller's destination sits directly under
     # an already-existing year folder (or the library root), so this used
     # to be a no-op distinction - but /photos/delete's trash/YYYY/YYYY-MM-DD/
