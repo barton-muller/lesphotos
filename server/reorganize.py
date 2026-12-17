@@ -536,6 +536,38 @@ def rename_moment(library, moment_path, new_label, new_date=None):
     return new_path
 
 
+def _refuse_clashes(files, dest):
+    """
+    shutil.move silently replaces an existing file, which would destroy an
+    original (two cameras both producing IMG_0001.jpg is ordinary). Refuses
+    the whole batch before anything moves. lower(): the Mac dev filesystem
+    is case-insensitive.
+    """
+    names = set()
+    clashes = []
+    for f in files:
+        dest_file = dest / f.name
+        if f.name.lower() in names or (dest_file.exists() and not dest_file.samefile(f)):
+            clashes.append(f.name)
+        names.add(f.name.lower())
+    if clashes:
+        raise FileExistsError(f"a file with the same name is already there: {clashes}")
+
+
+def _remove_if_emptied(folder):
+    """
+    Removes a merged-away moment folder, but only host clutter goes with it.
+    Anything else still inside (a subfolder of photos) keeps the folder.
+    """
+    for entry in folder.iterdir():
+        if entry.name in platform_hosts.IGNORED_DIRNAMES and entry.is_dir():
+            shutil.rmtree(entry, ignore_errors=True)
+        elif entry.name == ".DS_Store":
+            entry.unlink()
+    if not any(folder.iterdir()):
+        folder.rmdir()
+
+
 def merge_moments(library, moment_paths, new_label):
     """
     Combines two or more moment folders into one, e.g. "2024-06-10-madrid" +
@@ -558,27 +590,32 @@ def merge_moments(library, moment_paths, new_label):
     earliest = min(moment_paths, key=lambda p: p.name)
     date_prefix = date_prefix_str(earliest.name)
     dest = earliest.parent / f"{date_prefix}-{new_label}"
+    files = [
+        f for src in moment_paths for f in _iter_moment_files(src)
+        if f.name != ".DS_Store"
+    ]
+    _refuse_clashes(files, dest)
     dest.mkdir(exist_ok=True)
 
     conn = db.connect(library)
     moved_paths = []
+    for f in files:
+        dest_file = dest / f.name
+        if dest_file.exists():  # already there: dest is one of the sources
+            continue
+        db.upsert_photo(conn, db.content_hash_of(f), f, favorite=None)
+        shutil.move(str(f), str(dest_file))
+        _register_photo(conn, dest_file)
+        moved_paths.append(dest_file)
     for src_moment in moment_paths:
-        for f in _iter_moment_files(src_moment):
-            db.upsert_photo(conn, db.content_hash_of(f), f, favorite=None)
-            dest_file = dest / f.name
-            shutil.move(str(f), str(dest_file))
-            _register_photo(conn, dest_file)
-            moved_paths.append(dest_file)
-        # Host bookkeeping (e.g. Synology's @eaDir) left behind by the
-        # filtered iteration above would make a plain rmdir() fail on a
-        # non-empty directory - shutil.rmtree tolerates it the same way
-        # DSM itself regenerates the cache for the surviving files.
-        shutil.rmtree(src_moment, ignore_errors=True)
+        if not src_moment.samefile(dest):
+            _remove_if_emptied(src_moment)
 
     moment_id = str(uuid.uuid4())
     db.upsert_moment(conn, moment_id, dest, dest.name)
     for src_moment in moment_paths:
-        conn.execute("DELETE FROM moments WHERE path = ?", (str(src_moment),))
+        if src_moment != dest:
+            conn.execute("DELETE FROM moments WHERE path = ?", (str(src_moment),))
     conn.commit()
 
     _reindex_moved(conn, moved_paths)
@@ -663,19 +700,7 @@ def _move_photos_no_scan(conn, photo_paths, dest_moment_path):
     if missing:
         raise FileNotFoundError(f"{len(missing)} photo(s) no longer exist on disk: {missing}")
 
-    # shutil.move silently replaces an existing file, which would destroy an
-    # original (two cameras both producing IMG_0001.jpg is ordinary). Refuse
-    # the whole batch before anything moves. lower(): the Mac dev filesystem
-    # is case-insensitive.
-    names = set()
-    clashes = []
-    for f in photo_paths:
-        dest_file = dest_moment_path / f.name
-        if f.name.lower() in names or (dest_file.exists() and not dest_file.samefile(f)):
-            clashes.append(f.name)
-        names.add(f.name.lower())
-    if clashes:
-        raise FileExistsError(f"a file with the same name is already there: {clashes}")
+    _refuse_clashes(photo_paths, dest_moment_path)
 
     # parents=True: every existing caller's destination sits directly under
     # an already-existing year folder (or the library root), so this used
