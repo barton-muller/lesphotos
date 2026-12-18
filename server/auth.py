@@ -57,6 +57,10 @@ def connect():
     if "watch_paths" not in existing_cols:
         conn.execute("ALTER TABLE users ADD COLUMN watch_paths TEXT")
         conn.commit()
+    if "token_gen" not in existing_cols:
+        # Bumped to log a user out everywhere (manage.py logout-everywhere).
+        conn.execute("ALTER TABLE users ADD COLUMN token_gen INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
     return conn
 
 
@@ -219,30 +223,56 @@ def load_secret(required: bool = True) -> str:
     return secrets.token_hex(32)
 
 
-def mint_token(secret: str, user_id: str, ttl_s: int = TOKEN_TTL_S) -> str:
+def mint_token(secret: str, user_id: str, gen: int = 0, ttl_s: int = TOKEN_TTL_S) -> str:
+    """user_id.gen.expiry.signature (gen 0 tokens from before had no gen part)."""
     expiry = str(int(time.time()) + ttl_s)
-    payload = f"{user_id}.{expiry}"
+    payload = f"{user_id}.{gen}.{expiry}"
     sig = hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
 
-def parse_token(secret: str, token: str | None) -> str | None:
-    """Returns the user_id if the token is well-formed, correctly signed and
-    unexpired; otherwise None."""
+def parse_token(secret: str, token: str | None) -> tuple[str, int] | None:
+    """(user_id, gen) if the token is correctly signed and unexpired, else None.
+    The caller must still check gen against the user's current token_gen."""
     if not token:
         return None
     parts = token.split(".")
-    if len(parts) != 3:
+    if len(parts) == 3:
+        user_id, expiry, sig = parts
+        gen = "0"
+        payload = f"{user_id}.{expiry}"
+    elif len(parts) == 4:
+        user_id, gen, expiry, sig = parts
+        payload = f"{user_id}.{gen}.{expiry}"
+    else:
         return None
-    user_id, expiry, sig = parts
-    expected = hmac.new(
-        secret.encode(), f"{user_id}.{expiry}".encode(), hashlib.sha256
-    ).hexdigest()
+    expected = hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
         return None
     try:
         if int(expiry) <= time.time():
             return None
+        return user_id, int(gen)
     except ValueError:
         return None
-    return user_id
+
+
+def user_for_token(secret: str, token: str | None):
+    """The user row a token belongs to, or None (bad, expired or revoked)."""
+    parsed = parse_token(secret, token)
+    if not parsed:
+        return None
+    conn = connect()
+    try:
+        user = get_user_by_id(conn, parsed[0])
+    finally:
+        conn.close()
+    if user is None or user["token_gen"] != parsed[1]:
+        return None
+    return user
+
+
+def revoke_tokens(conn, name: str) -> bool:
+    cur = conn.execute("UPDATE users SET token_gen = token_gen + 1 WHERE name = ?", (name,))
+    conn.commit()
+    return cur.rowcount > 0

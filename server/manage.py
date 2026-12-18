@@ -16,6 +16,9 @@ see another library.
     python3 manage.py add-watch-path alice /volume1/homes/alice/Photos/MobileBackup/iPhone
     python3 manage.py remove-watch-path alice /volume1/homes/alice/Photos/MobileBackup/iPhone
     python3 manage.py remove-user alice
+    python3 manage.py index alice          # scan the folders (also: POST /api/index)
+    python3 manage.py logout-everywhere alice
+    python3 manage.py purge-trash alice --older-than 30
 """
 
 import argparse
@@ -25,7 +28,8 @@ from pathlib import Path
 
 import auth
 import config
-from appdb import db
+import ingest
+import store
 
 
 def _prompt_password(user: str) -> str:
@@ -55,7 +59,7 @@ def cmd_add_user(args):
     print(f"created {args.name}")
     print(f"  library: {lib.photos_root}")
     print(f"  state:   {lib.sidecar}/  (created on first index)")
-    print(f"\nnext: python3 indexer.py --user {args.name} --no-derive")
+    print(f"\nnext: python3 manage.py index {args.name}")
 
 
 def cmd_list_users(args):
@@ -71,7 +75,7 @@ def cmd_list_users(args):
         # Report the backlog too: it's the number that answers "is this
         # user's library actually usable yet?"
         try:
-            conn2 = db.connect(lib)
+            conn2 = store.connect(lib)
             total = conn2.execute("SELECT COUNT(*) c FROM photos").fetchone()["c"]
             pending = conn2.execute("SELECT COUNT(*) c FROM media WHERE derived = 0").fetchone()["c"]
             unreadable = conn2.execute("SELECT COUNT(*) c FROM failed_reads").fetchone()["c"]
@@ -143,6 +147,45 @@ def cmd_remove_user(args):
     print(f"removed login for {args.name}. Photos untouched.")
 
 
+def _user_library(name):
+    conn = auth.connect()
+    row = auth.get_user_by_name(conn, name)
+    if not row:
+        sys.exit(f"no such user: {name}")
+    return auth.library_for(row)
+
+
+def cmd_index(args):
+    print(ingest.scan(_user_library(args.name), verbose=True))
+
+
+def cmd_logout_everywhere(args):
+    conn = auth.connect()
+    if not auth.revoke_tokens(conn, args.name):
+        sys.exit(f"no such user: {args.name}")
+    print(f"every existing login of {args.name} now fails; they sign in again.")
+
+
+def cmd_purge_trash(args):
+    """
+    Really delete trashed photos older than N days. The only code that deletes
+    an original, and only from trash/, and only from a shell on the NAS.
+    """
+    import time
+    library = _user_library(args.name)
+    trash = library.photos_root / "trash"
+    cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - args.older_than * 86400))
+    victims = [p for p, _ in ingest.walk(trash)
+               if any(part[:10] < cutoff for part in p.relative_to(trash).parts[:-1]
+                      if len(part) >= 10 and part[4] == "-")]
+    print(f"{len(victims)} files in trash older than {args.older_than} days")
+    if not victims or (not args.yes and input("delete them for good? [y/N] ").lower() != "y"):
+        return
+    for p in victims:
+        p.unlink()
+    print(ingest.scan(library, root=trash))
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Manage lesphotos users",
@@ -179,6 +222,20 @@ def main():
     p.add_argument("name")
     p.add_argument("path")
     p.set_defaults(func=cmd_remove_watch_path)
+
+    p = sub.add_parser("index", help="scan a library's folders now")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_index)
+
+    p = sub.add_parser("logout-everywhere", help="invalidate all of a user's sessions")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_logout_everywhere)
+
+    p = sub.add_parser("purge-trash", help="delete trashed photos for good")
+    p.add_argument("name")
+    p.add_argument("--older-than", type=int, default=30, help="days (default 30)")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(func=cmd_purge_trash)
 
     p = sub.add_parser("remove-user", help="delete a login (never touches photos)")
     p.add_argument("name")

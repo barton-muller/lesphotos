@@ -141,3 +141,45 @@ def date_prefix_str(name):
         if m:
             return m.group(1)
     return name
+
+
+# ---------------------------------------------------------------------------
+# v2: one place that turns a folder (relative to the library root) into the
+# date the timeline sorts it by and the heading it shows.
+# ---------------------------------------------------------------------------
+
+import calendar
+from pathlib import PurePosixPath
+
+
+def moment_sort_date(folder: str) -> str | None:
+    """
+    The date a folder sorts by, as YYYY-MM-DD, or None (sorts last).
+
+    A day-level moment ("2024-06-12-Leeds") sorts by its own date. A month
+    folder ("2024-06", "2024-06-Label", or "2024/06") sorts as the LAST day
+    of its month: it usually holds that month's newest arrivals, and a fixed
+    date means a new photo never reshuffles the rest of the folder.
+    """
+    p = PurePosixPath(folder)
+    name, parent = p.name, p.parent.name
+    if has_day_level_prefix(name):
+        d = parse_moment_date_prefix(name)
+        return d.isoformat() if d else None
+    d = parse_moment_date_from_parts(name, parent)
+    if d is None:
+        return None
+    last = calendar.monthrange(d.year, d.month)[1]
+    return d.replace(day=last).isoformat()
+
+
+def moment_label(folder: str) -> str:
+    """
+    The text after the date: "2024-06-12-fort-william" -> "fort-william".
+    Empty for a plain date or month folder, whose heading is just the date.
+    """
+    name = PurePosixPath(folder).name
+    prefix = date_prefix_str(name)
+    if prefix == name and not has_date_prefix(name):
+        return "" if _BARE_MONTH.match(name) else name
+    return name[len(prefix):].lstrip("-")

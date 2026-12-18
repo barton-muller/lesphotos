@@ -6,7 +6,7 @@
 # safe to re-run; only regenerates what's missing.
 #
 # playwright.config.ts's webServer runs this directly. It builds and serves
-# the real production client (api:root_app), not `vite dev` - matching how
+# the real production client (app:app), not `vite dev` - matching how
 # CLAUDE.md says validation should happen ("driving the real running app"),
 # and sidestepping the vite proxy entirely (one process, one port).
 set -euo pipefail
@@ -24,8 +24,8 @@ PY="$REPO_ROOT/.venv/bin/python"
 mkdir -p "$DATA_DIR"
 
 # Client: build once, or if the source is newer than the last build. The
-# server (api:root_app) serves this built dist directly - see CLAUDE.md,
-# "Serving is api:root_app ... not api:app".
+# server (app:app) serves this built dist directly - see CLAUDE.md,
+# "Serving is app:app ... not api:app".
 cd "$REPO_ROOT/client/web"
 if [ ! -f dist/index.html ] || find src -newer dist/index.html -print -quit | grep -q .; then
   echo "[test-server] building client..." >&2
@@ -57,11 +57,17 @@ fi
 "$PY" manage.py add-user e2e "$PHOTOS_ROOT" --password e2e-test-password-123 >&2 \
   || echo "[test-server] user e2e already exists, continuing" >&2
 
-# Index (idempotent/incremental - see CLAUDE.md's "--no-derive run at
-# filesystem speed" note; re-running after the first is fast either way).
+# Index, start, then make the thumbnails the server cannot make itself
+# (it never decodes; tools/make_thumbs.py does that here, through the API).
 echo "[test-server] indexing..." >&2
-"$PY" indexer.py --user e2e >&2
+"$PY" manage.py index e2e >&2
 
 echo "[test-server] starting on :$PORT (data dir: $DATA_DIR)" >&2
-exec "$REPO_ROOT/.venv/bin/uvicorn" api:root_app --app-dir "$REPO_ROOT/server" \
-  --host 127.0.0.1 --port "$PORT"
+"$REPO_ROOT/.venv/bin/uvicorn" app:app --app-dir "$REPO_ROOT/server" \
+  --host 127.0.0.1 --port "$PORT" &
+SERVER=$!
+trap 'kill $SERVER' EXIT
+until curl -sf "http://127.0.0.1:$PORT/api/health" >/dev/null; do sleep 0.3; done
+LESPHOTOS_PASSWORD=e2e-test-password-123 "$PY" "$REPO_ROOT/tools/make_thumbs.py" \
+  "http://127.0.0.1:$PORT" e2e >&2
+wait $SERVER

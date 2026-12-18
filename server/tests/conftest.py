@@ -1,12 +1,7 @@
-"""
-Test-only environment setup, evaluated before any test module imports
-api.py (which needs LESPHOTOS_SECRET at import time - see auth.load_secret)
-or auth.py (which needs LESPHOTOS_DATA_DIR resolvable). Neither value needs
-to be real: these tests never open auth.sqlite3 or sign a real cookie, they
-just need the module-level guards in api.py/auth.py to pass.
-"""
+"""Environment for the tests, set before app.py/auth.py are imported."""
 
 import os
+import tempfile
 
 os.environ.setdefault("LESPHOTOS_SECRET", "test-secret-not-for-production-use")
-os.environ.setdefault("LESPHOTOS_DATA_DIR", "/tmp/lesphotos-pytest-data")
+os.environ.setdefault("LESPHOTOS_DATA_DIR", tempfile.mkdtemp(prefix="lesphotos-test-"))
