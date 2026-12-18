@@ -33,6 +33,7 @@ import re
 import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from starlette.applications import Starlette
@@ -454,14 +455,64 @@ def merge_moments(request, library, data):
 # Upload (the phone app)
 # ---------------------------------------------------------------------------
 
+_DAY_SLACK = timedelta(hours=26)  # the phone's clock zone vs the camera's
+
+
+def _same_photo(conn, name: str, taken: str):
+    """
+    A photo already in the library with this file name (or name-1, name-2 ...)
+    taken within a day of `taken`. This is what recognises a phone's original
+    when the library holds a copy with different bytes: a Google Takeout export
+    rewrites the metadata, so the hash never matches.
+    """
+    stem, ext = os.path.splitext(name)
+    if not stem or not ext:
+        return None
+    try:
+        when = datetime.fromisoformat(taken)
+    except (TypeError, ValueError):
+        return None
+    pattern = re.compile(rf"^{re.escape(stem)}(-\d+)?{re.escape(ext)}$", re.IGNORECASE)
+    for r in conn.execute(
+        "SELECT p.photo_id, p.path, m.taken_at FROM photos p JOIN media m USING (content_hash) "
+        "WHERE instr(lower('/' || p.path), lower(?)) > 0 AND p.path NOT LIKE 'trash/%' AND m.is_motion_clip = 0",
+        ("/" + stem,),
+    ):
+        if not pattern.match(r["path"].rsplit("/", 1)[-1]):
+            continue
+        try:
+            if abs(datetime.fromisoformat(r["taken_at"]) - when) <= _DAY_SLACK:
+                return r["photo_id"]
+        except ValueError:
+            continue
+    return None
+
+
 def upload_check(request, library, data):
     """
     {"hashes": [sha256...]} -> {"have": {sha256: id}}
     {"device": d, "local": [local ids]} -> {"uploaded": {local id: id}}
+    {"device": d, "named": [{"local", "name", "taken"}]} -> {"named": {local id: id}}
+        the same photo by file name and capture time (local wall time), for
+        copies whose bytes differ; a match is remembered for that device.
     """
     hashes = [h for h in data.get("hashes", []) if isinstance(h, str) and SHA.match(h)][:2000]
     local = [str(x) for x in data.get("local", [])][:5000]
-    out = {"have": {}, "uploaded": {}}
+    named = [n for n in data.get("named", []) if isinstance(n, dict)][:500]
+    out = {"have": {}, "uploaded": {}, "named": {}}
+    if named:
+        with store.reading(library) as conn:
+            for n in named:
+                pid = _same_photo(conn, str(n.get("name", "")), str(n.get("taken", "")))
+                if pid:
+                    out["named"][str(n.get("local") or n.get("name"))] = pid
+        device = str(data.get("device") or "")
+        found = [(str(n["local"]), out["named"][str(n["local"])]) for n in named
+                 if n.get("local") and str(n["local"]) in out["named"]]
+        if device and found:
+            with store.writing(library) as conn:
+                conn.executemany("INSERT OR REPLACE INTO uploads VALUES (?, ?, ?)",
+                                 [(device, loc, pid) for loc, pid in found])
     with store.reading(library) as conn:
         for i in range(0, len(hashes), 500):
             chunk = hashes[i:i + 500]

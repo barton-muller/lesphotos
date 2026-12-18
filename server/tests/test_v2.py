@@ -167,6 +167,26 @@ def test_upload_with_phone_made_thumbnails(env):
     assert c["alice"].put(f"/api/upload/{sha}?name=../../x.sh", content=data).status_code == 400
 
 
+def test_upload_check_by_name_and_time(env):
+    """A phone original whose bytes differ from the library's copy (Takeout)."""
+    roots, c = env
+    named = by_name(feed(c["alice"])[0])
+    want = named["IMG_1.jpg"]["id"]  # taken 2024-06-12 10:00:01
+    def check(name, taken, local="9"):
+        r = c["alice"].post("/api/upload/check", json={
+            "device": "phone3", "named": [{"local": local, "name": name, "taken": taken}]})
+        assert r.status_code == 200, r.text
+        return r.json()["named"]
+    assert check("IMG_1.jpg", "2024-06-12T11:00:01") == {"9": want}          # another zone
+    assert check("img_1.JPG", "2024-06-12T10:00:01", "10") == {"10": want}   # case
+    assert check("IMG_1.jpg", "2024-06-20T10:00:01", "11") == {}             # a different day
+    assert check("IMG_10.jpg", "2024-06-12T10:00:01", "12") == {}            # a different name
+    assert check("IMG_1.jpg", "not a date", "13") == {}
+    # Remembered for this phone: next time the cheap check answers.
+    again = c["alice"].post("/api/upload/check", json={"device": "phone3", "local": ["9"]}).json()
+    assert again["uploaded"] == {"9": want}
+
+
 def test_moments_moves_and_trash(env):
     roots, c = env
     named = by_name(feed(c["alice"])[0])
