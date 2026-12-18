@@ -62,7 +62,7 @@ export default defineConfig({
   ],
   webServer: {
     command: './tests/setup/test-server.sh',
-    url: `${BASE_URL}/lesphotos-api/health`,
+    url: `${BASE_URL}/api/health`,
     // The bootstrap script is idempotent (skips regenerating the library/
     // account/build if already present), so reusing an already-running
     // instance across repeated `npx playwright test` calls during local

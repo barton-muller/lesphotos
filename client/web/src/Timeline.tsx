@@ -2,12 +2,11 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  createMomentFromPhotos,
+  createMoment as createMomentOnServer,
   isStaleEditError,
   mergeMoments,
   renameMoment,
-  suggestMomentName,
-  suggestMomentNameForPhotos,
+  trashPhotos,
 } from './api'
 import { db, getPhotosVersion, subscribePhotosVersion, type PhotoMeta } from './db'
 import { toggleFavorite } from './favorites'
@@ -16,7 +15,6 @@ import { usePinchZoom } from './usePinchZoom'
 import { StarIcon } from './StarIcon'
 import { RangeIcon } from './RangeIcon'
 import { PencilIcon } from './PencilIcon'
-import { PinIcon } from './PinIcon'
 import { CloseIcon } from './CloseIcon'
 import { CheckIcon } from './CheckIcon'
 import { CheckSquareIcon } from './CheckSquareIcon'
@@ -490,21 +488,6 @@ function MomentHeader({
     }
   }
 
-  async function suggest() {
-    setStatus('Looking up location…')
-    try {
-      const result = await suggestMomentName(momentPath)
-      if (result.suggestion) {
-        setLabel(result.suggestion)
-        setStatus('')
-      } else {
-        setStatus('No GPS data found for this moment')
-      }
-    } catch (err) {
-      setStatus(`Suggestion failed: ${err instanceof Error ? err.message : String(err)}`)
-    }
-  }
-
   if (editing && !mergeMode) {
     const controlHeight = HEADER_HEIGHT - 5
     const smallButton = {
@@ -561,16 +544,6 @@ function MomentHeader({
           style={{ ...smallButton, display: 'flex', alignItems: 'center', color: 'var(--danger)', borderColor: 'var(--danger)' }}
         >
           <CloseIcon size={13} />
-        </button>
-        <button
-          type="button"
-          data-testid="suggest-name-button"
-          onClick={suggest}
-          title="Suggest a name from location"
-          style={{ ...smallButton, display: 'flex', alignItems: 'center', gap: 4 }}
-        >
-          <PinIcon size={12} />
-          Suggest
         </button>
         {status && <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{status}</span>}
       </form>
@@ -1174,9 +1147,11 @@ export function Timeline({
     if (!photos || selectedIds.size === 0 || !newMomentLabel.trim()) return
     setCreateStatus('Creating…')
     try {
-      const selectedPaths = photos.filter((p) => selectedIds.has(p.id)).map((p) => p.path)
-      const result = await createMomentFromPhotos(selectedPaths, newMomentLabel.trim(), newMomentDate || undefined)
-      setCreateStatus(`Created "${result.new_path}" with ${result.moved_count} photo(s)`)
+      const selected = photos.filter((p) => selectedIds.has(p.id))
+      // The moment's date: as typed, else the earliest selected photo's day.
+      const date = newMomentDate || selected.map((p) => p.date.slice(0, 10)).sort()[0]
+      const result = await createMomentOnServer(selected.map((p) => p.id), newMomentLabel.trim(), date)
+      setCreateStatus(`Created "${result.folder}" with ${selected.length} photo(s)`)
       setSelectedIds(new Set())
       setSelectionMode(false)
       setNewMomentLabel('')
@@ -1192,20 +1167,18 @@ export function Timeline({
     }
   }
 
-  async function suggestNewMomentLabel() {
+  async function trashSelected() {
     if (!photos || selectedIds.size === 0) return
-    setCreateStatus('Looking up location…')
+    if (!window.confirm(`Move ${selectedIds.size} photo(s) to the trash?`)) return
+    setCreateStatus('Moving to trash…')
     try {
-      const selectedPaths = photos.filter((p) => selectedIds.has(p.id)).map((p) => p.path)
-      const result = await suggestMomentNameForPhotos(selectedPaths)
-      if (result.suggestion) {
-        setNewMomentLabel(result.suggestion)
-        setCreateStatus('')
-      } else {
-        setCreateStatus('No GPS data found for this selection')
-      }
+      await trashPhotos([...selectedIds])
+      setCreateStatus(`Moved ${selectedIds.size} photo(s) to the trash`)
+      setSelectedIds(new Set())
+      setSelectionMode(false)
+      onNeedsSync()
     } catch (err) {
-      setCreateStatus(`Suggestion failed: ${err instanceof Error ? err.message : String(err)}`)
+      setCreateStatus(`Failed: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 
@@ -1232,7 +1205,7 @@ export function Timeline({
     setMergeStatus('Merging…')
     try {
       const result = await mergeMoments([...selectedMomentPaths], mergeLabel.trim())
-      setMergeStatus(`Merged into "${result.new_path}"`)
+      setMergeStatus(`Merged into "${result.folder}"`)
       setSelectedMomentPaths(new Set())
       setMergeMode(false)
       setMergeLabel('')
@@ -1312,16 +1285,6 @@ export function Timeline({
             />
             <button
               type="button"
-              data-testid="suggest-new-moment-name-button"
-              onClick={suggestNewMomentLabel}
-              title="Suggest a name from location"
-              style={{ display: 'flex', alignItems: 'center', gap: 4 }}
-            >
-              <PinIcon size={13} />
-              <span className="suggest-label">Suggest</span>
-            </button>
-            <button
-              type="button"
               data-testid="create-moment-button"
               className="icon-button"
               aria-label="Create moment"
@@ -1331,6 +1294,15 @@ export function Timeline({
               onClick={createMoment}
             >
               <CheckIcon size={14} />
+            </button>
+            <button
+              type="button"
+              data-testid="trash-button"
+              title="Move to trash"
+              style={{ color: 'var(--danger)', borderColor: 'var(--danger)' }}
+              onClick={trashSelected}
+            >
+              Trash
             </button>
           </>
         )}

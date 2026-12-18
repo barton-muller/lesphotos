@@ -12,7 +12,7 @@ test('logs in and renders the timeline grid', async ({ page }) => {
 })
 
 test('server /health reports a version', async ({ request, baseURL }) => {
-  const resp = await request.get(`${baseURL}/lesphotos-api/health`)
+  const resp = await request.get(`${baseURL}/api/health`)
   expect(resp.ok()).toBe(true)
   const body = await resp.json()
   expect(body.ok).toBe(true)

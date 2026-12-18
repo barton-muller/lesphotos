@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { TransformWrapper, TransformComponent, type ReactZoomPanPinchRef } from 'react-zoom-pan-pinch'
 import type { PhotoMeta } from './db'
-import { compatUrl, motionUrl, originalUrl } from './api'
+import { compatUrl, motionUrl, playUrl } from './api'
 import { shareOrDownloadPhoto } from './download'
 import { toggleFavorite } from './favorites'
 import { getFullRes, type FullResSource } from './fullres'
@@ -95,7 +95,7 @@ export function PhotoViewer({ photos, index, onClose, onNavigate }: PhotoViewerP
       el.pause()
     }
   }, [motionPlaying, photo.id])
-  const videoSrc = useCompat ? compatUrl(photo.id) : originalUrl(photo.id)
+  const videoSrc = useCompat ? compatUrl(photo.id) : playUrl(photo.id)
   // Shared with the grid, so opening a photo reuses the thumbnail already
   // resident rather than minting a second object URL for the same blob (the
   // old useMemo here also never revoked its URL).

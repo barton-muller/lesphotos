@@ -48,16 +48,11 @@ export default defineConfig({
     host: true,
     // Proxied rather than fetched cross-origin so the browser sees one
     // origin, which is what the samesite=lax session cookie needs. In
-    // production there is no proxy at all: server/api.py serves the built
-    // client itself, so it is genuinely same-origin. The old '/api' entry
-    // pointing at PhotoView (:8000) is gone with PhotoView itself.
+    // production there is no proxy at all: server/app.py serves the built
+    // client itself, so it is genuinely same-origin.
     proxy: {
-      // No rewrite: the server mounts the API at /lesphotos-api itself (see
-      // api:root_app, which serves the API and the built client from one
-      // origin). Stripping the prefix here removed it a second time, so
-      // /session 404'd and /login came back 405 - the paths landed on the
-      // client-serving app instead of the API.
-      '/lesphotos-api': 'http://localhost:8001',
+      // The server serves the API under /api and the built client at /.
+      '/api': 'http://localhost:8001',
     },
   },
   // `vite preview` (serving the production build, needed to test the real
@@ -67,12 +62,8 @@ export default defineConfig({
   preview: {
     host: true,
     proxy: {
-      // No rewrite: the server mounts the API at /lesphotos-api itself (see
-      // api:root_app, which serves the API and the built client from one
-      // origin). Stripping the prefix here removed it a second time, so
-      // /session 404'd and /login came back 405 - the paths landed on the
-      // client-serving app instead of the API.
-      '/lesphotos-api': 'http://localhost:8001',
+      // The server serves the API under /api and the built client at /.
+      '/api': 'http://localhost:8001',
     },
   },
 })

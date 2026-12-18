@@ -6,6 +6,7 @@ import { StarIcon } from './StarIcon'
 import { StatusBar } from './StatusBar'
 import { useIsNarrow } from './useIsNarrow'
 import { checkSession, fetchServerVersion, login, logout } from './api'
+import { makeMissingThumbnails } from './makeThumbs'
 import { db } from './db'
 import {
   downloadAllThumbnails,
@@ -187,6 +188,29 @@ function App() {
             ? `${result.downloaded} downloaded, ${result.failed} failed`
             : `${result.downloaded} downloaded`,
       )
+    } catch (err) {
+      setThumbDownloadMessage(err instanceof Error ? err.message : String(err))
+    } finally {
+      downloadAbortRef.current = null
+      downloadingRef.current = false
+      setDownloadingThumbs(false)
+    }
+  }
+
+  // Photos the server has no thumbnail for: make them here (see makeThumbs.ts).
+  async function runMakeThumbs() {
+    if (downloadingRef.current) return
+    downloadingRef.current = true
+    setDownloadingThumbs(true)
+    const controller = new AbortController()
+    downloadAbortRef.current = controller
+    try {
+      const { made, failed } = await makeMissingThumbnails(
+        (m, f) => setThumbDownloadMessage(`made ${m} thumbnails${f ? `, ${f} not readable here` : ''}`),
+        controller.signal,
+      )
+      setThumbDownloadMessage(made || failed ? `made ${made}, ${failed} not readable here` : 'no photos are missing a thumbnail')
+      if (made) runSync()
     } catch (err) {
       setThumbDownloadMessage(err instanceof Error ? err.message : String(err))
     } finally {
@@ -577,6 +601,19 @@ function App() {
                   <DownloadIcon size={15} />
                   {downloadingThumbs ? 'Stop' : 'Thumbs'}
                 </span>
+              </button>
+              <button
+                type="button"
+                data-testid="make-thumbs"
+                title="Make thumbnails in this browser for photos the server has none for"
+                disabled={downloadingThumbs}
+                onClick={() => {
+                  setMenuOpen(false)
+                  runMakeThumbs()
+                }}
+                style={{ display: 'block', width: '100%', textAlign: 'left', padding: '8px', whiteSpace: 'nowrap' }}
+              >
+                Make missing thumbnails
               </button>
               <button
                 type="button"
