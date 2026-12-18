@@ -95,48 +95,32 @@ Each library keeps its own database and thumbnails in `<library>/.lesphotos/`, s
 user's photos and everything derived from them stay together. Move the folder and its
 thumbnails come with it.
 
-## 6. Index — the staged part
-
-**Do not index everything at once.** Two phases, deliberately:
+## 6. Index
 
 ```sh
 cd /volume1/lesphotos/server
 export LESPHOTOS_DATA_DIR=/volume1/lesphotos-data
-
-# Phase 1: metadata only. No decoding, runs at filesystem speed.
-../.venv/bin/python indexer.py --user alice --no-derive
-
-# Phase 2: thumbnails, a batch at a time. Re-run whenever; it resumes.
-../.venv/bin/python indexer.py --user alice --derive-pending --limit 200
-../.venv/bin/python indexer.py --user alice --status
+../.venv/bin/python manage.py index alice
 ```
 
-Photos appear in the timeline **as their thumbnails are built** — the timeline only
-lists photos that have one, since a tile without a thumbnail would just be a broken
-image. So the library fills in progressively rather than appearing all at once.
+This reads file headers only (dates, sizes, video length) and never decodes a pixel, so
+it runs at filesystem speed on the NAS. A v1 library is migrated in place the first time
+it is opened (paths become relative to the library, ids and stars are kept).
 
-Run phase 2 as often as you like; `--status` shows what's left.
+Thumbnails and previews come from, in order:
 
-### Doing the bulk on the Mac
+1. **The phone**, which sends them with every upload (ReFra).
+2. **Synology's own `@eaDir` thumbnails**, copied as bytes once DSM has made them. The
+   server looks again every 10 minutes for photos that still have none.
+3. **Any client, on request.** `GET /api/pending` lists photos with no thumbnail. The web
+   app's menu has *Make missing thumbnails*, ReFra makes one the first time such a photo
+   is shown, and on a Mac:
 
-Derivatives are keyed by `photo_id`, so a cache built anywhere is valid anywhere.
-Mount the share, index against it, then copy the sidecar over:
+   ```sh
+   uv run python tools/make_thumbs.py http://nas:8001 alice
+   ```
 
-```sh
-# on the Mac, with the share mounted
-cd server
-LESPHOTOS_DATA_DIR=/tmp/lesphotos-mac \
-  ../.venv/bin/python indexer.py --root "/Volumes/homes/alice/Photos"
-
-# then push the whole sidecar - database and thumbnails together
-rsync -av "/Volumes/homes/alice/Photos/.lesphotos/" \
-          alice@nas:/volume1/homes/alice/Photos/.lesphotos/
-```
-
-Copy `.lesphotos/` as a unit. The database records which photos have thumbnails; move
-one without the other and they disagree. Do it while the server is stopped — SQLite
-does not like a file changing underneath it. `--root` needs no account, which is why
-the Mac doesn't need the auth database.
+A photo without a thumbnail is still listed; it just shows a blank tile until one exists.
 
 ## 7. Run it
 
@@ -160,26 +144,26 @@ it's plain HTTP with a session cookie.
 
 ## 8. Optional: the upload watcher
 
-Makes new phone photos show up within moments of upload instead of waiting for someone
-to run the indexer by hand. Off by default — no user has any watch path configured
-until you set one, and the daemon exits immediately (logging why) if none exist.
+For phone apps that back up into a folder (Synology Photos' backup). ReFra uploads
+straight to the server and needs no watcher. Off until a watch path is set:
 
 ```sh
 python3 manage.py add-watch-path <user> <folder-the-phone-backs-up-into>
 ```
 
-Then a **second, separate** Task Scheduler entry, same shape as step 7's but pointing
-at `run-watcher.sh` instead of `run.sh` — this is deliberately its own process, not
-folded into the server, so a stuck or crashed watcher can never take the API down (see
-`server/watcher.py`'s own docstring):
+Then a **second, separate** Task Scheduler entry, **run as root** (the backup app writes
+files only their owner can read; only root can hand them to the `lesphotos-service`
+group):
 
 ```sh
 /volume1/lesphotos/deploy/run-watcher.sh >> /volume1/lesphotos-data/watcher.log 2>&1
 ```
 
-It moves each new file into `<library>/<YYYY>/<YYYY-MM>/` (not a full dated moment —
-that's `auto_generate_moments`' job, run separately/periodically) and indexes just that
-one destination folder, so a photo becomes visible without a full library rescan.
+Every 10 seconds it moves settled files into `<library>/<YYYY>/<YYYY-MM>/` (folders it
+creates are group-writable, setgid) and writes a note to `<library>/.lesphotos/inbox/`.
+It never opens the database; the server indexes the note within 15 seconds. A file whose
+bytes are already in the library (for example when both Synology Photos and ReFra back
+up the same phone) is moved to `trash/duplicates/<date>/` by the server.
 
 ## Making changes
 
@@ -221,7 +205,7 @@ sudo -u lesphotos UV=/usr/local/bin/uv /usr/local/bin/uv sync
 
 # The process is now lesphotos-owned, so killing it needs sudo even as an
 # admin user like alice (a plain pkill fails with "Operation not permitted").
-sudo pkill -f "uvicorn api:root_app"
+sudo pkill -f "uvicorn app:app"
 ```
 
 **Then restart it either way** — both are equivalent and pick up the same code, since
@@ -242,14 +226,9 @@ that doc if this drifts from what actually works. **Task Scheduler's own task st
 needs updating to match** (both the "Run as" user and the command) before any of
 this survives a reboot - not yet done, tracked in `docs/known-issues.md`.
 
-**If a schema change is part of the update** (a new/changed column in
-`server/appdb/`), nothing extra is needed to migrate — `db.connect()` runs its
-migration on first connection, which happens automatically on the server's next
-request. Run `python3 indexer.py --user <name> --no-derive` once per library
-afterward only if you want existing rows to pick up a new derived column
-immediately rather than waiting for their next natural touch (a move, a favorite
-toggle, a re-index) — confirmed safe to run against a live library while the
-server is up.
+**If a schema change is part of the update**, nothing extra is needed: `store.connect()`
+migrates on first open, which happens on the server's next request. A migration starts a
+new epoch, so every client lists the library again once (a few seconds per 10,000 photos).
 
 Nothing durable lives in the checkout, so `git pull` can never touch photos, thumbnails,
 accounts or stars.
@@ -279,19 +258,19 @@ password, or read another library.
 **Someone is logged out unexpectedly** — `LESPHOTOS_SECRET` changed, or
 `deploy/lesphotos.env` isn't being read.
 
-**A photo is missing from the timeline** — it has no thumbnail yet. Check
-`indexer.py --user <name> --status`.
+**A photo shows as a blank tile** — it has no thumbnail yet. `GET /api/pending` lists
+them; see step 6 for the three ways they get filled.
 
-**Photos moved or were renamed outside the app** — re-run the indexer with `--prune`
-to drop rows whose file is gone. Moving files by hand breaks the invariant that all
-moves go through the app (see CLAUDE.md).
+**Photos moved or were renamed outside the app** — run `manage.py index <name>` (or
+`POST /api/index`). Moved files keep their id, missing ones are dropped. Moving
+files by hand still breaks the invariant that all moves go through the app (see CLAUDE.md).
 
 **A phone upload never appears, even with the watcher running** — check
 `manage.py list-users` shows the watch path under that user, then check the watcher's
 own log for the file's name: a permission mismatch between whatever account uploads
 the file and whatever account the watcher runs as looks exactly like this and is
-silent otherwise (see CLAUDE.md's indexer `failed_reads` notes — the same class of bug,
-same fix: `chmod g+r` on the source folder).
+silent otherwise. The watcher must run as root; the same fix applies by hand:
+`chmod g+r` on the source folder.
 
 ## Restarting / stopping
 
@@ -300,7 +279,7 @@ manual stop are done over SSH — see "Restarting the server on the NAS" in
 CLAUDE.md for the exact commands. In short:
 
 ```sh
-pkill -f "uvicorn api:root_app"
+pkill -f "uvicorn app:app"
 UV=<absolute path from `which uv`> /bin/bash /volume1/lesphotos/app/deploy/run.sh \
   >> /volume1/lesphotos/data/server.log 2>&1 &
 ```

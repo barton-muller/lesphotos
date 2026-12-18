@@ -29,22 +29,26 @@ handling than it would on any dev machine's SSD — see `docs/decisions/thumb-sh
 2. **Originals are never modified.** No EXIF/XMP writes to store app state. Test photos used
    by the fakelib generators are copied, never edited in place.
 
-3. **All moves/renames go through the app**, never by hand in Finder. This is what makes
-   appdb safe to treat as authoritative rather than needing to reconcile against surprise
-   external changes. `reorganize.py` is the only thing that moves files.
+3. **All moves/renames go through the app.** `mover.py` is the only thing that moves files
+   inside a library; the watcher only files new arrivals from a phone backup folder into
+   `YYYY/YYYY-MM/`. A move done in Finder anyway is survivable (a scan finds the same bytes
+   at a new path and keeps the `photo_id`), but it is a repair path, not the design.
 
 4. **`photo_id` is permanent.** Minted once per photo, kept across every move. Derivatives
    live at `cache/<photo_id>/`, so a rename doesn't invalidate them. Never key anything
    durable on a path or a content hash — a path changes on every move, and a hash changes if
-   a photo is ever edited in place, which would orphan its stars.
+   a photo is ever edited in place, which would orphan its stars. Ids are mirrored to
+   `.lesphotos/ids.json` (hash → id) and stars to `stars.json`, so a rebuilt database gets
+   the same ids and the same stars back.
 
 5. **Never accept a client-supplied path without validating it stays under the caller's
-   own library root.** `_resolve_host_path()` in `api.py`; `photo_id` params are
-   regex-validated as bare UUIDs.
+   own library root.** `mover.check_folder()` for every folder a client names, `_inside()`
+   in `app.py` before any file is served; `photo_id` params are regex-validated as bare
+   UUIDs. Uploads never take a path at all: the server files them by date.
 
 6. **A request's library comes from its session, never from a parameter or a global.**
-   `Depends(current)` yields a `Session` carrying the user's `config.Library`; everything
-   downstream takes paths and databases from it. This is what makes cross-user access
+   `_library(request)` in `app.py` turns the token (Bearer header or cookie) into the
+   user's `config.Library`; everything downstream takes paths and databases from it. This is what makes cross-user access
    impossible rather than merely forbidden — there is no way to *name* another user's
    library, so there is no check to forget. Never reintroduce a module-level
    `PHOTOS_ROOT`: two concurrent requests would race on it, and a path check that reads a
@@ -54,13 +58,24 @@ handling than it would on any dev machine's SSD — see `docs/decisions/thumb-sh
    covers all of them. Account management is `manage.py` over SSH, so the running server
    has no privileged code path at all. Don't add an admin role or an admin endpoint.
 
-8. **The client's IndexedDB `favorite` field is `0 | 1`, never `boolean`.** IndexedDB's key
+8. **The NAS never decodes pixels (v2).** Thumbnails and previews come from the phone at
+   upload (`PUT /api/upload/{sha}/thumb|preview` before the original), from Synology's own
+   `@eaDir` files (copied as bytes), or from any client that works through `GET /api/pending`
+   and PUTs them back (web: "Make missing thumbnails"; ReFra: on first view; Mac:
+   `tools/make_thumbs.py`). Metadata is read from headers only (`media_info.py`, `mp4.py`).
+   This is what keeps the server near 35-40 MB on a 1 GB NAS. Don't add a decode path to
+   the server "just for one format".
+
+9. **The client's IndexedDB `favorite` field is `0 | 1`, never `boolean`.** IndexedDB's key
    types don't include boolean, so a boolean-typed indexed field silently can't be queried by
    `.equals()`. Any new indexed boolean-ish field must use `0 | 1` from the start.
 
 ## Gotchas worth not rediscovering
 
 ### Indexing / images
+
+Since v2 the server decodes nothing; the PIL/HEIC/ffmpeg-decode notes below apply to
+`tools/make_thumbs.py` and to anyone tempted to bring decoding back to the NAS.
 
 - **`Image.draft()` only downscales in powers of two, and only when the target is at least
   half the source.** `PREVIEW_MAX=1600` against a 3072px photo silently did *not* scale and
@@ -100,7 +115,8 @@ handling than it would on any dev machine's SSD — see `docs/decisions/thumb-sh
   the older PhotoStation package) had no effect — the Photos app apparently uses a
   different indexing path. What worked: **Synology Photos → Settings → excluded file
   extensions → add `webp`.** Cache derivatives are always exactly `thumb.webp` /
-  `preview.webp` (`_derive_one` in `indexer.py`), so this is a clean, low-collateral filter
+  `preview.webp` (`ingest.DERIVATIVES`), even when the bytes inside are JPEG (borrowed from
+  `@eaDir`; the type is sniffed when served), so this is a clean, low-collateral filter
   — the only cost is that a library can no longer contain a real `.webp` *original* photo
   without it also being hidden from Synology Photos, which in practice is a non-issue.
 - **Synology's ffmpeg has NO video decoders** — no hevc, no h264, and no `/dev/dri`
@@ -133,9 +149,9 @@ handling than it would on any dev machine's SSD — see `docs/decisions/thumb-sh
 - **`Image.open()` reads the header without decoding**, which is what makes
   `--no-derive` run at filesystem speed. The expensive part of indexing is always the
   decode, never the metadata.
-- **`/timeline` filters on `derived = 1`**, so a photo is invisible until it has a
-  thumbnail. That is deliberate (a tile with no thumbnail is a broken image) and it is
-  why a staged index makes the library fill in progressively. Don't "fix" it.
+- **v2 lists every photo, with `thumb: 0` when none exists yet.** The v1 rule (invisible
+  until derived) is gone because the NAS can no longer derive; the failsafe is `/pending`
+  plus a client that fills it, and the 10-minute background retry of `@eaDir`.
 
 ### Client
 
@@ -144,9 +160,11 @@ handling than it would on any dev machine's SSD — see `docs/decisions/thumb-sh
   in-flight full-res fetch was cancelled repeatedly and the viewer showed the thumbnail
   forever. Key on `photo.id`. Related: don't revoke an object URL in the same effect's
   cleanup — revoke it when its replacement is ready.
-- **`/timeline/count` must use the exact same WHERE as `/timeline`** (`derived = 1 AND
-  is_motion_clip = 0`). The client trusts a count match to skip a full relist entirely, so a
-  mismatched filter would either force needless relists or, worse, wrongly skip one.
+- **Every change gets its own `changed_seq` (unique index, from `meta.seq`).** Clients page
+  `/api/changes?since=N` by it; two rows sharing a number could fall between two pages and be
+  skipped forever. A change that should reach clients must go through `store.touch()` /
+  `store.next_seq()`, inside `store.writing()`. A new `epoch` (rebuild, migration) makes
+  every client list everything again.
 - **Metadata sync must write incrementally, per server page, never buffer the whole
   library then write once.** Buffering meant the status bar and the grid both stayed blank
   for the full sync duration (30-60s+ on a few thousand photos), and thumbnails for early
@@ -205,19 +223,19 @@ handling than it would on any dev machine's SSD — see `docs/decisions/thumb-sh
   changed or absent value logs all users out. It used to default to a per-process random
   value, which meant every NAS restart silently logged everyone out — the server now
   refuses to start instead.
-- **The API is mounted under `/lesphotos-api` in production too**, not at the root. Vite
-  proxies that prefix in dev, so keeping it in production means the client's URLs are
-  identical in both — the alternative was a build-time switch that only ever executes on
-  the NAS, and therefore only breaks there.
+- **The API is mounted under `/api` in production too**, not at the root (v1 used
+  `/lesphotos-api`). Vite proxies that prefix in dev, so the client's URLs are identical in
+  both. ReFra appends `/api` to the address the user types.
 - **The static client mount must stay last.** It is mounted at `/` with `html=True` and
   matches everything, so anything mounted after it is unreachable.
 
-- **`reorganize.py` validates every path before touching the filesystem.** The caller's list
-  can legitimately drift from disk. `api.py`'s `_run_reorganize()` turns `FileNotFoundError`/
-  `FileExistsError` into a clean **409**, not a 500 — route any new reorganize-calling
-  endpoint through it.
-- **Everything runs synchronously in the request.** No job queue. Fine at 54 photos in 296ms;
-  a bulk `auto-generate` across thousands would tie up a worker.
+- **`mover.py` validates every path before touching the filesystem** and never overwrites
+  (a clash gets `name-1.ext`). It raises `mover.Refused`, which the `api()` wrapper in
+  `app.py` turns into a **409**; `LookupError` is 404 and `ValueError` 400. Route every new
+  endpoint through `api()`.
+- **One writer per library.** `store.writing()` holds a per-library lock; reads use WAL and
+  never wait. The watcher runs as root and therefore never opens the database: it leaves a
+  note in `.lesphotos/inbox/` and the server's background loop (every 15 s) indexes it.
 
 ## Testing
 
@@ -254,8 +272,8 @@ cd .. && UV=$(command -v uv) ./deploy/run.sh    # reads deploy/lesphotos.env
 ```
 
 `deploy/lesphotos.env` is gitignored and holds the secret; `run.sh` fails loudly if it is
-missing. Serving is `api:root_app` (client + API), not `api:app` (API alone) — the client
-calls `/lesphotos-api/*`, so `api:app` alone gives 404s on every request.
+missing. Serving is `app:app`: one Starlette app with the API under `/api` and the built
+client at `/` (v1 had `api:root_app` and `api:app`; both are gone).
 
 **Don't invent a new secret to get unblocked.** A fresh one invalidates every existing
 session, which looks like "login is broken" to anyone else using the machine.
@@ -307,7 +325,7 @@ ssh alice@nas
 
 # The process is lesphotos-owned now, so a plain pkill fails with "Operation not
 # permitted" even for an admin user like alice - sudo is required to kill it.
-sudo pkill -f "uvicorn api:root_app"
+sudo pkill -f "uvicorn app:app"
 
 sudo -u lesphotos UV=/usr/local/bin/uv /bin/bash /volume1/lesphotos/app/deploy/run.sh \
   >> /volume1/lesphotos/data/server.log 2>&1 &

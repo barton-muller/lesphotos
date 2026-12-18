@@ -22,9 +22,10 @@
 
 ## What it is
 
-**Low footprint.** One ~50&nbsp;MB server process. Indexing, HEIC decoding and ffmpeg run as
-short-lived subprocesses that exit, so nothing heavy stays resident and it idles on almost any
-hardware.
+**Low footprint.** One server process of about 35-40&nbsp;MB that never decodes a pixel:
+thumbnails come from the phone that uploads a photo, from the NAS's own thumbnail files, or
+from any client that is asked to make the missing ones. It runs on a 1&nbsp;GB Synology and
+is meant to run on a 256&nbsp;MB one.
 
 **Offline thumbnails.** Sync once, download the thumbnails (Profile, then *Download all*), and the
 whole timeline lives in your browser's IndexedDB. Scrolling makes zero network requests and works
@@ -34,10 +35,13 @@ with no connection. Previews and originals are fetched only when you open a phot
 are a rebuildable cache stored inside the library (`.lesphotos/`), originals are never modified,
 and renaming a moment in the app renames the folder on disk.
 
-**Good to know.** lesphotos does not receive uploads from phones. Get photos into your folders
-however you already do (Synology's mobile apps, SMB, rsync, anything that writes files) and it
-indexes what lands there; an optional watcher does that automatically. Each user has their own
-library and there is no shared timeline or admin account.
+**One API for the web app and the phone app.** Both mirror the library's metadata from a
+change feed (`/api/changes?since=N`), so a phone and a browser see the same thing and catch
+up with one small request. The Android app is a fork of
+[ReFra](https://github.com/IacobIonut01/ReFra) with a lesphotos provider; it backs up the
+phone, sending the thumbnail with each photo. Photos can also arrive any other way that
+writes files (Synology Photos' backup, SMB, rsync): an optional watcher files them by date.
+Each user has their own library and there is no shared timeline or admin account.
 
 ## How it's set up
 
@@ -57,13 +61,15 @@ library and there is no shared timeline or admin account.
 
 ### By the numbers
 
+On the Synology DS124 (1&nbsp;GB RAM, one spinning disk), 29,290 photos:
+
 | | |
 |---|---|
-| Memory, idle | **~50 MB**, one process, no container |
-| Scrolling 60 screens | **0 network requests** |
-| One thumbnail | **1.4 ms**, ~20 KB |
-| Rename a moment | **~65 ms** |
-| Re-index when nothing changed | **0.08 s** for 2,332 files |
+| Memory, idle | **35 MB**, one process, no container |
+| Memory, while a client lists the whole library | **~40 MB** (68 MB peak) |
+| Whole-library listing | 30 pages of 1,000, **~0.17 s** each |
+| Scrolling 60 screens | **0 network requests** once thumbnails are on the device |
+| One thumbnail | ~50-60 ms over Tailscale |
 | Disk overhead | **~5%** of your originals for thumbnails and previews |
 
 ### Quick start
@@ -72,9 +78,10 @@ library and there is no shared timeline or admin account.
 uv sync
 export LESPHOTOS_DATA_DIR=./server/data
 uv run python server/manage.py add-user alice /path/to/alice/Photos
-uv run python server/indexer.py --user alice
+uv run python server/manage.py index alice
 LESPHOTOS_SECRET=$(python3 -c 'import secrets;print(secrets.token_hex(32))') \
-  uv run uvicorn api:root_app --port 8001 --app-dir server
+  uv run uvicorn app:app --port 8001 --app-dir server
+uv run python tools/make_thumbs.py http://localhost:8001 alice   # thumbnails, on a computer
 ```
 
 Then build the client (`cd client/web && npm install && npm run build`) and open
@@ -93,40 +100,43 @@ The rest of this page is for people who want to know how it works, run it, or ha
 flowchart TB
     subgraph NAS["NAS — Synology DS124 (1GB RAM, ARM)"]
         FS["&lt;user&gt;/Photos/<br/><b>originals — source of truth</b><br/>2026/2026-03-15-Skiing/"]
-        IDX["indexer.py<br/><i>on demand, then exits</i>"]
         CACHE[".lesphotos/cache/&lt;photo_id&gt;/<br/>thumb.webp · preview.webp"]
-        DB[(".lesphotos/appdb.sqlite3<br/>path ↔ photo_id ↔ hash<br/>stars · media metadata<br/><i>one per user, inside their library</i>")]
-        AUTH[("auth.sqlite3<br/>4 accounts → photos_root")]
-        API["api.py — FastAPI + uvicorn<br/><b>the only resident process, ~50MB</b><br/>serves the client too"]
+        DB[(".lesphotos/appdb.sqlite3<br/>path ↔ photo_id ↔ hash · stars<br/>change numbers · tombstones")]
+        MIR[".lesphotos/ids.json · stars.json<br/><i>so a rebuild keeps ids and stars</i>"]
+        AUTH[("auth.sqlite3<br/>accounts → photos_root")]
+        API["app.py — Starlette + uvicorn<br/><b>the only resident process, ~35-40MB</b><br/>reads headers, never pixels"]
+        W["watcher.py (root)<br/>files phone-backup arrivals<br/>by date, never opens the DB"]
+        EA["@eaDir (Synology's own thumbnails)"]
 
-        FS -- "walk, skip unchanged<br/>by (mtime, size)" --> IDX
-        IDX -- "derive" --> CACHE
-        IDX -- "register" --> DB
-        AUTH -- "cookie → which library" --> API
-        API -- "SELECT ORDER BY taken_at" --> DB
+        AUTH -- "token → which library" --> API
+        API --> DB
+        API --> MIR
         API -- "sendfile()" --> CACHE
         API -- "sendfile() + Range" --> FS
+        EA -- "copied once" --> CACHE
+        W -- "move + note in .lesphotos/inbox/" --> FS
     end
 
-    subgraph BROWSER["Phone / laptop — React PWA"]
-        SYNC["sync.ts<br/><i>on open + after any edit</i>"]
-        IDB[("IndexedDB<br/>~40MB of thumbnails")]
-        GRID["Timeline — virtualized grid<br/>~180 tiles mounted, not 2,332"]
-        VIEW["PhotoViewer<br/>preview swap · video"]
+    subgraph WEB["Browser — React PWA"]
+        WS["sync.ts: /changes?since=N"]
+        IDB[("IndexedDB<br/>metadata · thumbnails on demand")]
     end
 
-    API -- "GET /timeline<br/>~300 B/photo, no pixels" --> SYNC
-    API -- "GET /media/{id}/thumb<br/>~20KB, once per photo" --> SYNC
-    SYNC --> IDB
-    IDB -- "blob URLs, LRU capped at 240" --> GRID
-    API -- "GET /media/{id}/preview ~200KB<br/>GET /media/{id}/original (video)" --> VIEW
-    GRID -- "tap" --> VIEW
-    VIEW -- "rename · merge · star" --> API
-    API -- "move files, update appdb" --> FS
+    subgraph PHONE["Android — ReFra fork"]
+        RP["LesphotosProvider: /changes?since=N"]
+        ROOM[("Room · image cache")]
+        UP["backup: SHA-256, thumb + preview<br/>made on the phone, then the original"]
+    end
+
+    API -- "GET /api/changes" --> WS --> IDB
+    API -- "GET /api/changes" --> RP --> ROOM
+    UP -- "PUT /api/upload/{sha}/thumb|preview<br/>PUT /api/upload/{sha}" --> API
+    WS -- "GET /api/pending → PUT thumb/preview" --> API
 ```
 
-**The key property:** after the first sync, scrolling makes **zero network requests**.
-Thumbnails live on the device, so browsing works offline and instantly.
+**The key properties:** a client asks only for what changed since the number it last saw,
+and the server spends no memory or CPU on pixels. See
+[v2-one-api.md](docs/decisions/v2-one-api.md) for every endpoint and what each side holds.
 
 ## Design choices
 
@@ -138,68 +148,66 @@ with no software at all.
 rename/move. Derivatives are keyed by it, so *moving a photo doesn't invalidate its
 thumbnail*. This is why a rename is ~60ms rather than a full-library rescan.
 
-**Nothing expensive stays resident.** One uvicorn process (~50MB idle). The indexer, ffmpeg,
-and HEIC decoding are all subprocesses that exit — ffmpeg peaks ~350MB decoding HEVC, but the
-server never carries it.
+**Nothing expensive runs on the NAS.** One uvicorn process. Dates, sizes and video lengths
+come from file headers (`media_info.py`, `mp4.py`); decoding happens on phones and laptops,
+which are far faster than the NAS anyway.
 
-**Incremental by default.** The indexer skips unchanged files on `(mtime, size)` without
-opening them: 2,332 files re-checked in 0.08s. The steady-state cost is ~nothing.
+**Incremental by default.** A scan skips unchanged files on `(mtime, size)` without
+opening them, and recognises a file moved outside the app by its bytes, keeping its id.
 
 **Static files, plain HTTP.** Derivatives are served with `sendfile()` — Python never touches
 image bytes — and cached `immutable` for a year. No WebSockets: the traffic is files, and HTTP
 gives caching, range requests, and service workers for free.
 
 **Originals are never modified.** No EXIF writes for app state. Stars live in appdb and are
-mirrored to a plain-text `stars.json` as a readable backup.
+mirrored to a plain-text `stars.json`; ids to `ids.json`. Videos whose index sits at the end
+of the file are streamed with the index moved to the front on the fly (`/play`), without
+touching the file.
 
 **Each user has their own library, and no one is an admin.** Four accounts, four photo
 folders, no cross-access — enforced structurally rather than by permission check: a
-request's database and paths come from its session cookie, and nothing can name another
+request's database and paths come from its token, and nothing can name another
 user's library. A library's database, thumbnails and stars live *inside its own photos
 folder* (`.lesphotos/`), so they travel with the photos they describe. See
 [per-user-libraries.md](docs/decisions/per-user-libraries.md).
 
-**Thumbnails are generated in stages.** `--no-derive` registers metadata at filesystem
-speed; `--derive-pending --limit N` fills in pixels a batch at a time, resumable, and the
-bulk can be done on a faster machine and copied across. See
-[staged-thumbnail-generation.md](docs/decisions/staged-thumbnail-generation.md).
+**Deleting is trash.** From the web app or the phone, a photo moves to `trash/<date>/` in the
+library. Only `manage.py purge-trash` on the NAS deletes for good.
 
 ### Deliberate limitations
 
 - **Video: originals are HEVC, with an H.264 fallback where the host provides one.**
   ~95% of the library is HEVC — Safari/iOS decode it natively, Firefox doesn't. The
   original is served untouched by default; if playback fails the client retries
-  `/media/{id}/compat`, which serves DSM's own transcode (720×960 against the original's
+  `/api/photos/{id}/compat`, which serves DSM's own transcode (720×960 against the original's
   1920×1440, so quality is preserved for everyone who didn't need the fallback). 1,663 of
   1,678 videos have one; the rest simply don't play in Firefox.
 - **No shared/family library.** Each user has their own; a genuinely shared timeline
   would be real work (see [per-user-libraries.md](docs/decisions/per-user-libraries.md)).
-- **Sync fetches every thumbnail.** ~390MB at 100GB — fine against a ~3GB browser quota.
-  Needs windowing somewhere past 300GB; see
-  [client-cache-scaling.md](docs/decisions/client-cache-scaling.md).
-- **All work is synchronous in the request.** No job queue. Fine at 54 photos in 296ms.
+- **Thumbnails are fetched as they scroll into view**; *Download all* makes the whole
+  library offline. See [client-cache-scaling.md](docs/decisions/client-cache-scaling.md).
+- **No location-based moment names** any more: they needed a 20 MB geographic index in the
+  server's memory. They could come back on the client.
 
 ## Layout
 
 ```
 server/
-  api.py          FastAPI: /timeline, /media/{id}/{thumb,preview,original,metadata},
-                  /index, /login, /favorite, /moments/{rename,merge,create,auto-generate}
+  app.py          the whole HTTP API (every endpoint is listed in its docstring)
                   and, in production, the built client itself
-  auth.py         users, scrypt passwords, signed session tokens
-  config.py       where everything lives - Library(photos_root) -> db/cache/stars paths
-  manage.py       user administration over SSH (add-user, passwd, list-users)
-  indexer.py      walks a library, writes derivatives, incremental + resumable
-  platform_hosts.py  host-specific workarounds (Synology @eaDir posters), kept
-                  out of the core so the rest of the app stays portable
-  reorganize.py   moves files, updates appdb — all mutations go through here
-  geocoding.py    opt-in reverse geocoding for moment name suggestions
-  appdb/          SQLite schema + helpers
-  fakelib/        synthetic library generators for scale testing
+  store.py        the library database: schema, v1 migration, change numbers, mirrors
+  ingest.py       scanning, upload, thumbnails received from clients, the inbox
+  mover.py        moves, moments, trash: the only code that moves files
+  media_info.py   dates, sizes and video length from file headers
+  mp4.py          MP4 box reading, and the moov-first layout for streaming
+  platform_hosts.py  Synology specifics (@eaDir thumbnails, H.264 copies)
+  auth.py         users, scrypt passwords, signed revocable tokens
+  watcher.py      files phone-backup arrivals by date (runs as root, no DB)
+  manage.py       accounts, index, logout-everywhere, purge-trash (over SSH)
+tools/            make_thumbs.py, Google Takeout import, geocoding
 client/web/       React + Vite PWA
-  src/sync.ts     full relist + diff against IndexedDB
-  src/db.ts       Dexie schema (thumbnail cache + bounded full-res LRU)
-  src/thumbnails.ts   object-URL store, LRU capped
+  src/sync.ts     the change feed into IndexedDB
+  src/makeThumbs.ts   makes the thumbnails the server is missing
   src/Timeline.tsx    virtualized moment-grouped grid
 docs/decisions/   why things are the way they are
 ```
@@ -214,25 +222,19 @@ uv sync
 # one account per person, each pointed at its own photos folder
 export LESPHOTOS_DATA_DIR=./server/data
 uv run python server/manage.py add-user alice ./server/data/photos/alice
-
-# index: metadata first (fast), then thumbnails in batches
-uv run python server/indexer.py --user alice --no-derive
-uv run python server/indexer.py --user alice --derive-pending --limit 200
-uv run python server/indexer.py --user alice --status
+uv run python server/manage.py index alice
 
 # serve. LESPHOTOS_SECRET is required - the server refuses to start without
 # it, because a random per-process value logs everyone out on restart.
 LESPHOTOS_SECRET=$(python3 -c 'import secrets;print(secrets.token_hex(32))') \
-  uv run uvicorn api:root_app --port 8001 --app-dir server
+  uv run uvicorn app:app --port 8001 --app-dir server
 
 # client
 cd client/web && npm install && npm run dev     # http://localhost:5173
 ```
 
-`api:root_app` serves both the API (under `/lesphotos-api`) and the built client;
-`api:app` is the API alone.
-
-`vite.config.ts` proxies `/lesphotos-api/*` to `:8001` so the browser sees one origin.
+`app:app` serves the API under `/api` and the built client at `/`. `vite.config.ts`
+proxies `/api/*` to `:8001` so the browser sees one origin.
 
 Service workers only activate in a production build — to test offline behaviour:
 
@@ -240,18 +242,18 @@ Service workers only activate in a production build — to test offline behaviou
 cd client/web && npm run build && npm run preview -- --port 4173
 ```
 
+Tests: `uv run python -m pytest server/tests` and, in `client/web`, `npx playwright test`.
+
 ## Measured
 
-On the 2,332-item test library (2,288 jpg, 6 mov, 3 heic; 8.4GB originals):
+On the DS124 with 29,290 photos (v2, 2026-12-18):
 
 | | |
 |---|---|
-| server idle | **~50MB**, one process, no container |
-| `/timeline` (500 photos) | 51ms, 147KB |
-| one thumbnail | 1.4ms, ~20KB |
-| 60 thumbnails, 12 parallel | 42ms, 1.1MB |
-| rename a moment | 62–73ms |
-| incremental index (nothing changed) | 0.08s, 32MB |
-| full client sync | 32s → 42MB in IndexedDB |
-| scrolling 60 screens | **0 requests**, heap flat at 9.5MB |
-| derivative cache | 427MB for 8.4GB of originals (~5%) |
+| server idle | **35 MB** RSS |
+| after a client lists everything | ~39 MB RSS, 68 MB peak |
+| one-off migration of the v1 database | ~90 MB peak |
+| `/api/changes`, 1,000 rows | ~174 ms, ~240 KB before gzip |
+| `/api/moments` (603 moments) | 0.33-0.42 s |
+| one thumbnail | 50-64 ms over Tailscale |
+| upload of a photo with its thumbnails | 0.93 s |

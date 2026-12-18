@@ -19,8 +19,8 @@ UV="${UV:-$HOME/.local/bin/uv}"
 [ -x "$UV" ] || { echo "uv not found at $UV - see deploy/README.md" >&2; exit 1; }
 
 cd "$APP_DIR"
-# --app-dir server so `import api` resolves; root_app (not app) is the one
-# that serves both the API and the built client.
+# --app-dir server so `import app` resolves. One app serves the API under /api
+# and the built client at /.
 exec "$UV" run --no-dev uvicorn app:app \
     --app-dir server \
     --host 0.0.0.0 \

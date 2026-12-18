@@ -16,9 +16,9 @@ ENV_FILE="$APP_DIR/deploy/lesphotos.env"
 
 # shellcheck disable=SC1090
 . "$ENV_FILE"
-# The watcher only ever calls auth.py/indexer.py directly, never the API
-# over HTTP, so it needs LESPHOTOS_DATA_DIR (to find auth.sqlite3 and each
-# user's watch_paths) but none of the API-serving variables.
+# The watcher reads auth.sqlite3 for each user's watch paths and never opens a
+# library database: it moves files and leaves a note in .lesphotos/inbox/ for
+# the server. It needs LESPHOTOS_DATA_DIR but none of the API variables.
 export LESPHOTOS_DATA_DIR
 
 UV="${UV:-$HOME/.local/bin/uv}"
