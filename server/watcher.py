@@ -62,7 +62,7 @@ def _note(library, paths, gid):
 
 def _mkdirs(root: Path, folder: Path, gid):
     """Create folders the server (not root) can later move photos out of."""
-    missing = []
+    target, missing = folder, []
     while not folder.exists() and folder != root:
         missing.append(folder)
         folder = folder.parent
@@ -71,6 +71,13 @@ def _mkdirs(root: Path, folder: Path, gid):
         if gid is not None:
             os.chown(d, -1, gid)
         d.chmod(0o2775)
+    # A folder an older watcher made as root without group write (2026-10..12
+    # on the first NAS): the server could not move or trash anything in it.
+    st = target.stat()
+    if st.st_uid == 0 and not st.st_mode & 0o020:
+        if gid is not None:
+            os.chown(target, -1, gid)
+        target.chmod(0o2775)
 
 
 def handle(library, path: Path, gid) -> Path:

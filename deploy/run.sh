@@ -19,6 +19,11 @@ UV="${UV:-$HOME/.local/bin/uv}"
 [ -x "$UV" ] || { echo "uv not found at $UV - see deploy/README.md" >&2; exit 1; }
 
 cd "$APP_DIR"
+# Folders and files the server makes (moments, trash, thumbnails) are shared
+# with the library's group, like everything the watcher files. The service
+# account's default (077) made them private to it, hiding new moments from the
+# library's owner and from Synology Photos.
+umask 002
 # --app-dir server so `import app` resolves. One app serves the API under /api
 # and the built client at /.
 exec "$UV" run --no-dev uvicorn app:app \
