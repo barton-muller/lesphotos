@@ -562,6 +562,7 @@ def index_status(request, library, _):
 
 
 NIGHTLY_SCAN_HOUR = 4  # local time
+_bad_libraries: dict[str, str] = {}
 
 
 def _background(stop: threading.Event):
@@ -580,14 +581,22 @@ def _background(stop: threading.Event):
             nightly = time.localtime().tm_hour == NIGHTLY_SCAN_HOUR and scanned_on != today
             for user in users:
                 library = auth.library_for(user)
-                if not library.photos_root.is_dir():
-                    continue
-                ingest.process_inbox(library)
-                if tick % 40 == 0:
-                    ingest.retry_host_thumbs(library)
-                    ingest.clean_incoming(library)
-                if nightly and not _scanning.get(str(library.photos_root), {}).get("running"):
-                    log.info("nightly scan of %s: %s", library.photos_root, ingest.scan(library))
+                # One unreadable library (wrong permissions) must not stall the others.
+                try:
+                    if not library.photos_root.is_dir():
+                        continue
+                    ingest.process_inbox(library)
+                    if tick % 40 == 0:
+                        ingest.retry_host_thumbs(library)
+                        ingest.clean_incoming(library)
+                    if nightly and not _scanning.get(str(library.photos_root), {}).get("running"):
+                        log.info("nightly scan of %s: %s", library.photos_root, ingest.scan(library))
+                    _bad_libraries.pop(str(library.photos_root), None)
+                except Exception as e:
+                    key, msg = str(library.photos_root), f"{type(e).__name__}: {e}"
+                    if _bad_libraries.get(key) != msg:  # log once, not every 15 s
+                        log.error("library %s skipped: %s", key, msg)
+                        _bad_libraries[key] = msg
             if nightly:
                 scanned_on = today
             store.flush_mirrors()
