@@ -122,6 +122,10 @@ Thumbnails and previews come from, in order:
 
 A photo without a thumbnail is still listed; it just shows a blank tile until one exists.
 
+Files that land straight in a library folder, without the watcher (Synology Photos
+backing up an iPhone into its own folder, a copy made in Finder), are picked up by a
+full scan the server runs every night at 04:00, or sooner by `manage.py index`.
+
 ## 7. Run it
 
 ```sh

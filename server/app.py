@@ -561,15 +561,23 @@ def index_status(request, library, _):
     return _scanning.get(str(library.photos_root), {"running": False})
 
 
+NIGHTLY_SCAN_HOUR = 4  # local time
+
+
 def _background(stop: threading.Event):
     """Every 15 s: files the watcher dropped off, and the favourites/ids copies.
-    Every 10 min: NAS-made thumbnails that appeared late, stale partial uploads."""
+    Every 10 min: NAS-made thumbnails that appeared late, stale partial uploads.
+    Once a night: a full scan, for files put straight into a library folder
+    (Synology Photos backing up an iPhone into its own folder, a copy in Finder)."""
     tick = 0
+    scanned_on = None
     while not stop.wait(15):
         try:
             conn = auth.connect()
             users = auth.list_users(conn)
             conn.close()
+            today = time.strftime("%Y-%m-%d")
+            nightly = time.localtime().tm_hour == NIGHTLY_SCAN_HOUR and scanned_on != today
             for user in users:
                 library = auth.library_for(user)
                 if not library.photos_root.is_dir():
@@ -578,6 +586,10 @@ def _background(stop: threading.Event):
                 if tick % 40 == 0:
                     ingest.retry_host_thumbs(library)
                     ingest.clean_incoming(library)
+                if nightly and not _scanning.get(str(library.photos_root), {}).get("running"):
+                    log.info("nightly scan of %s: %s", library.photos_root, ingest.scan(library))
+            if nightly:
+                scanned_on = today
             store.flush_mirrors()
         except Exception:
             log.exception("background loop")
