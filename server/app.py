@@ -24,7 +24,9 @@ Endpoints, in the order a client uses them:
   POST /api/index                      rescan the folders
 """
 
+import gzip
 import hashlib
+import json
 import logging
 import os
 import re
@@ -101,8 +103,22 @@ def api(fn, body=False):
             raise HTTPException(404, "not found")
         except ValueError as e:
             raise HTTPException(400, str(e))
-        return out if isinstance(out, Response) else JSONResponse(out, headers=NO_STORE)
+        if isinstance(out, Response):
+            return out
+        return _json(request, out)
     return handler
+
+
+def _json(request: Request, data) -> Response:
+    """JSON, gzipped when large: the change feed is ~250 bytes a photo and
+    compresses about 5x, which matters on a phone over Tailscale."""
+    body = json.dumps(data, separators=(",", ":")).encode()
+    headers = dict(NO_STORE)
+    if len(body) > 2048 and "gzip" in request.headers.get("accept-encoding", ""):
+        body = gzip.compress(body, compresslevel=5)
+        headers["Content-Encoding"] = "gzip"
+        headers["Vary"] = "Accept-Encoding"
+    return Response(body, media_type="application/json", headers=headers)
 
 
 def _ids(data) -> list[str]:

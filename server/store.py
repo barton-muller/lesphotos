@@ -125,9 +125,8 @@ def _migrate(conn):
     if "photo_id" not in have:
         conn.execute("ALTER TABLE photos ADD COLUMN photo_id TEXT")
 
-    root = str(conn.library.photos_root) + "/"
-    total = conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
     absolute = conn.execute("SELECT COUNT(*) FROM photos WHERE path LIKE '/%'").fetchone()[0]
+    root = _old_root(conn) if absolute else ""
     if absolute:
         inside = conn.execute(
             "SELECT COUNT(*) FROM photos WHERE substr(path, 1, ?) = ?", (len(root), root)
@@ -186,6 +185,21 @@ def _migrate(conn):
     conn.executescript(INDEXES)
     conn.commit()
     export_mirrors(conn)
+
+
+def _old_root(conn) -> str:
+    """
+    The library root the v1 paths were stored under, ending in "/". Usually
+    this library's own root; if the library was moved (or copied), find the
+    old root by asking which tail of a stored path exists here.
+    """
+    here = conn.library.photos_root
+    for (path,) in conn.execute("SELECT path FROM photos WHERE path LIKE '/%' LIMIT 50"):
+        parts = Path(path).parts
+        for i in range(1, len(parts)):
+            if (here / Path(*parts[i:])).is_file():
+                return str(Path(*parts[:i])) + "/"
+    return str(here) + "/"
 
 
 def next_seq(conn) -> int:
