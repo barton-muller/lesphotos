@@ -469,22 +469,24 @@ def _same_photo(conn, name: str, taken: str):
     if not stem or not ext:
         return None
     try:
-        when = datetime.fromisoformat(taken)
+        when = datetime.fromisoformat(taken).replace(tzinfo=None)  # wall time, like taken_at
     except (TypeError, ValueError):
         return None
     pattern = re.compile(rf"^{re.escape(stem)}(-\d+)?{re.escape(ext)}$", re.IGNORECASE)
+    # Narrow by time first (indexed, a few dozen rows), then compare names in
+    # Python. Matching the name in SQL scanned every path: ~90 ms a photo on
+    # the Mac, about a second on the NAS. taken_at is always 19-character ISO,
+    # so a string range is a time range. The + keeps SQLite off the
+    # is_motion_clip index, which it otherwise prefers.
+    lo = (when - _DAY_SLACK).isoformat(timespec="seconds")
+    hi = (when + _DAY_SLACK).isoformat(timespec="seconds")
     for r in conn.execute(
-        "SELECT p.photo_id, p.path, m.taken_at FROM photos p JOIN media m USING (content_hash) "
-        "WHERE instr(lower('/' || p.path), lower(?)) > 0 AND p.path NOT LIKE 'trash/%' AND m.is_motion_clip = 0",
-        ("/" + stem,),
+        "SELECT p.photo_id, p.path FROM media m JOIN photos p USING (content_hash) "
+        "WHERE m.taken_at BETWEEN ? AND ? AND +m.is_motion_clip = 0 AND p.path NOT LIKE 'trash/%'",
+        (lo, hi),
     ):
-        if not pattern.match(r["path"].rsplit("/", 1)[-1]):
-            continue
-        try:
-            if abs(datetime.fromisoformat(r["taken_at"]) - when) <= _DAY_SLACK:
-                return r["photo_id"]
-        except ValueError:
-            continue
+        if pattern.match(r["path"].rsplit("/", 1)[-1]):
+            return r["photo_id"]
     return None
 
 
