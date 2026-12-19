@@ -400,7 +400,7 @@ def pending(request, library, _):
 
 def shards(request, library, _):
     with store.reading(library) as conn:
-        return {"shards": thumb_shards.list_shards(conn)}
+        return {"shards": thumb_shards.list_shards(conn, members=request.query_params.get("members") == "1")}
 
 
 def shard_zip(request, library, _):
@@ -618,6 +618,29 @@ NIGHTLY_SCAN_HOUR = 4  # local time
 _bad_libraries: dict[str, str] = {}
 
 
+SHARD_CATCH_UP = 100  # thumbnails per 15 s tick: a few seconds of disk reads (~35 ms each cold), then the lock is free
+_shards_complete: set[str] = set()
+_shard_skips: dict[str, int] = {}  # rows with no thumbnail file; they stay first in the order
+
+
+def _catch_up_shards(library):
+    """Thumbnails that exist but are in no bulk-download zip (made by v1 code
+    that skipped the zips) are added a few hundred at a time, so uploads are
+    never held up for long. Every v2 path adds to the zips itself, so once a
+    library is caught up this does nothing until the nightly scan re-checks."""
+    key = str(library.photos_root)
+    if key in _shards_complete:
+        return
+    with store.writing(library) as conn:
+        done = thumb_shards.backfill(conn, library, limit=SHARD_CATCH_UP, offset=_shard_skips.get(key, 0))
+    _shard_skips[key] = _shard_skips.get(key, 0) + done["skipped_no_thumb"]
+    if done["backfilled"]:
+        log.info("shards: added %s thumbnails for %s", done["backfilled"], key)
+    if done["total_candidates"] < SHARD_CATCH_UP:
+        _shards_complete.add(key)
+        _shard_skips.pop(key, None)
+
+
 def _background(stop: threading.Event):
     """Every 15 s: files the watcher dropped off, and the favourites/ids copies.
     Every 10 min: NAS-made thumbnails that appeared late, stale partial uploads.
@@ -639,6 +662,7 @@ def _background(stop: threading.Event):
                     if not library.photos_root.is_dir():
                         continue
                     ingest.process_inbox(library)
+                    _catch_up_shards(library)
                     if tick % 40 == 0:
                         ingest.retry_host_thumbs(library)
                         ingest.clean_incoming(library)
@@ -652,6 +676,8 @@ def _background(stop: threading.Event):
                         _bad_libraries[key] = msg
             if nightly:
                 scanned_on = today
+                _shards_complete.clear()
+                _shard_skips.clear()
             store.flush_mirrors()
         except Exception:
             log.exception("background loop")

@@ -102,12 +102,25 @@ def assign_and_append(conn: sqlite3.Connection, library, content_hash: str, phot
     )
 
 
-def list_shards(conn: sqlite3.Connection) -> list[dict]:
-    """[{shard, frozen, member_count}, ...] for the client's manifest endpoint."""
-    return [dict(row) for row in conn.execute("SELECT shard, frozen, member_count FROM thumb_shards ORDER BY shard")]
+def list_shards(conn: sqlite3.Connection, members: bool = False) -> list[dict]:
+    """
+    [{shard, frozen, member_count}, ...] for the client's manifest endpoint.
+    With members, each also lists its photo ids, so a client that already has
+    most thumbnails fetches only the shards holding ones it lacks (ReFra: about
+    1 MB of ids for 27,000 photos, against 500 MB of zips).
+    """
+    shards = [dict(row) for row in conn.execute("SELECT shard, frozen, member_count FROM thumb_shards ORDER BY shard")]
+    if members:
+        ids: dict[int, list[str]] = {s["shard"]: [] for s in shards}
+        for r in conn.execute("SELECT shard, photo_id FROM thumb_shard_members"):
+            ids.setdefault(r["shard"], []).append(r["photo_id"])
+        for s in shards:
+            s["ids"] = ids.get(s["shard"], [])
+    return shards
 
 
-def backfill(conn: sqlite3.Connection, library, verbose: bool = False) -> dict:
+def backfill(conn: sqlite3.Connection, library, verbose: bool = False, limit: int | None = None,
+             offset: int = 0) -> dict:
     """
     One-time catch-up for a library that had photos derived BEFORE the
     shard system existed: derive_pending only ever selects derived = 0
@@ -131,7 +144,7 @@ def backfill(conn: sqlite3.Connection, library, verbose: bool = False) -> dict:
         "FROM photos p JOIN media m ON m.content_hash = p.content_hash "
         "LEFT JOIN thumb_shard_members s ON s.content_hash = p.content_hash "
         "WHERE m.derived = 1 AND s.content_hash IS NULL "
-        "ORDER BY m.taken_at ASC"
+        "ORDER BY m.taken_at ASC" + (f" LIMIT {int(limit)} OFFSET {int(offset)}" if limit else "")
     ).fetchall()
 
     done = skipped = 0

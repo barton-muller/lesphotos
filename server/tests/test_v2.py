@@ -271,6 +271,32 @@ def test_missing_thumbnails_can_be_supplied(env):
     assert sum(s["member_count"] for s in shards) == 2  # the borrowed one and this one
 
 
+def test_shards_list_members_and_catch_up(env):
+    import zipfile
+    import app as app_module
+    roots, c = env
+    lib = config.Library(roots["alice"])
+    pend = c["alice"].get("/api/pending").json()["pending"]
+    for i, p in enumerate(pend):
+        c["alice"].put(f"/api/photos/{p['id']}/thumb", content=webp(20 + i))
+    # A thumbnail made by old code that skipped the zips.
+    with store.writing(lib) as conn:
+        conn.execute("DELETE FROM thumb_shard_members WHERE photo_id = ?", (pend[0]["id"],))
+    shards = c["alice"].get("/api/thumbs/shards?members=1").json()["shards"]
+    assert pend[0]["id"] not in {i for s in shards for i in s["ids"]}
+    assert "ids" not in c["alice"].get("/api/thumbs/shards").json()["shards"][0]
+
+    app_module._shards_complete.discard(str(lib.photos_root))
+    app_module._catch_up_shards(lib)
+    shards = c["alice"].get("/api/thumbs/shards?members=1").json()["shards"]
+    ids = [i for s in shards for i in s["ids"]]
+    assert len(ids) == len(set(ids)) == 5 and pend[0]["id"] in ids
+    z = c["alice"].get(f"/api/thumbs/shards/{shards[0]['shard']}")
+    with zipfile.ZipFile(io.BytesIO(z.content)) as zf:
+        assert set(zf.namelist()) == set(shards[0]["ids"])
+    assert str(lib.photos_root) in app_module._shards_complete
+
+
 def test_watcher_inbox(env, tmp_path):
     roots, c = env
     a = roots["alice"]
